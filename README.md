@@ -22,7 +22,21 @@ When the LPT receiver is a separate wallet, it must authorize the orchestrator b
 
 ## Run with a burner on Arbitrum One
 
-Set up the signing wallet in the existing `[keystore1]` section on your trusted machine. Keep `source_address` as the original orchestrator address and leave the receivers set to your intended payout wallets. Set `lpt_minval`, `eth_minval`, and `withdraw_to_receiver` before authorization because the delegate enforces those settings on-chain.
+Set up the signing wallet in the existing `[keystore1]` section on your trusted machine. Keep `source_address` as the original orchestrator address and leave the receivers set to your intended payout wallets. Set `lpt_minval`, `eth_minval`, `withdraw_to_receiver`, and the `delegate_*` options before authorization because the delegate enforces those settings on-chain. `lpt_minval` must be above 0 in delegated mode.
+
+The signing wallet can always call reward, transfer bonded stake above `lpt_minval`, withdraw fees, send ETH above `eth_minval`, and send liquid LPT. These actions only pay the receivers fixed in the delegate. A leaked signing wallet can time them, for example claiming earnings early in a round, but cannot redirect funds.
+
+The wallet chooses the outcome only for commission changes and votes. Each has its own switch in `[features]`. Turn off what you do not use:
+
+| Option | Default | Allows the signing wallet to |
+| --- | --- | --- |
+| `delegate_commission` | `true` | Change reward cut and fee share. Changes apply immediately. |
+| `delegate_treasury_votes` | `true` | Vote on treasury proposals. A cast vote cannot be changed. |
+| `delegate_poll_votes` | `true` | Vote on LIP polls. |
+
+With an option disabled, make that change from the original key or another tool.
+
+Set `sweep_lpt = true` to also send liquid (unbonded) LPT held by the orchestrator to the LPT receiver once it exceeds `lpt_threshold`. This works in both modes and is off by default, because LPT kept in the orchestrator wallet is often meant to be bonded later. To change an option later, re-authorize with `--replace`.
 
 Use an existing encrypted wallet keystore or create one:
 
@@ -50,7 +64,7 @@ python3 SiphonSetup.py authorize keystore1 \
   --source-password-file /path/to/original-password
 ```
 
-Omit `--source-password-file` to enter the original password at the prompt. SiphonSetup unlocks the original key, deploys and verifies the delegate using the configured signing wallet, then uses that wallet to submit the authorization signed by the original key. The original key signs for its current nonce, so other transactions from that account can invalidate an authorization before it mines.
+Omit `--source-password-file` to enter the original password at the prompt. Before the original key signs, setup prints the delegate address and settings and asks you to type `yes`. Pass `--yes` to skip the prompt in scripts. Pass `--verify-rpc URL` with a second Arbitrum One RPC from a different provider to check the source and delegate code there before signing. This protects against a single RPC reporting false code or addresses. SiphonSetup unlocks the original key, deploys and verifies the delegate using the configured signing wallet, then uses that wallet to submit the authorization signed by the original key. The original key signs for its current nonce, so other transactions from that account can invalidate an authorization before it mines.
 
 Put the signing wallet's keystore and password on the Siphon host using the same config fields. Keep the original orchestrator keystore and password on the trusted machine. Siphon discovers the installed implementation from the orchestrator address and checks its bytecode and settings at startup. A section without a `mode` runs in direct mode.
 
@@ -125,6 +139,8 @@ python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
 ```
+
+`requirements.txt` pins every package with hashes, and pip rejects files that do not match. The loose version ranges are in `requirements.in`. To update the pins, run the `uv pip compile` command at the top of `requirements.txt`. Install from the pinned file on the machine that runs `SiphonSetup.py`, because that process decrypts the original key.
 
 To troubleshoot the warning inside this environment:
 

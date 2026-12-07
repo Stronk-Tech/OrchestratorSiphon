@@ -13,7 +13,7 @@ from eth_account import Account
 from web3.exceptions import ContractLogicError
 
 from lib.Delegate import Delegation
-from SiphonSetup import activate, deploy, main, revoke
+from SiphonSetup import activate, crossCheck, deploy, main, revoke
 
 
 RPC = os.getenv("SIPHON_TEST_ANVIL_RPC")
@@ -56,8 +56,50 @@ class DelegationTests(unittest.TestCase):
     def fund(self, account):
         self.w3.manager.request_blocking("anvil_setBalance", [account.address, hex(10**18)])
 
-    def make_delegate(self, burner):
-        return Delegation(self.source.address, burner, self.receiver, self.receiver, 10**18, self.reserve, True)
+    def make_delegate(self, burner, permissions=7):
+        return Delegation(
+            self.source.address, burner, self.receiver, self.receiver, 10**18, self.reserve, True, permissions,
+        )
+
+    def test_rejects_zero_floor_and_unknown_permissions(self):
+        with self.assertRaisesRegex(ValueError, "lpt_minval"):
+            Delegation(self.source.address, self.burner, self.receiver, self.receiver, 0, self.reserve, True, 0)
+        with self.assertRaisesRegex(ValueError, "permission"):
+            self.make_delegate(self.burner, 8)
+
+    def test_liquid_lpt_sweep_through_delegate(self):
+        artifact = Path(__file__).resolve().parent / "out" / "SiphonDelegate.t.sol" / "MockToken.json"
+        if not artifact.exists():
+            self.skipTest("Run forge build first for the mock LPT token")
+        token = self.contract.token_contract
+        mock_abi = json.loads(artifact.read_text())
+        self.w3.manager.request_blocking("anvil_setCode", [token.address, mock_abi["deployedBytecode"]["object"]])
+        mint = self.w3.eth.contract(address=token.address, abi=mock_abi["abi"]).functions.mint(self.source.address, 5 * 10**18)
+        mint.transact({"from": self.w3.eth.accounts[0]})
+        delegation = self.make_delegate(self.burner, 0)
+        deploy(self.contract, delegation)
+        activate(self.contract, delegation, self.source, b"")
+        self.contract.State.orchestrators = [SimpleNamespace(
+            delegation=delegation, source_address=self.source.address, source_checksum_address=self.source.address,
+            receiver_checksum_address_LPT=self.receiver,
+        )]
+        self.contract.doSendLpt(0)
+        self.assertEqual(token.functions.balanceOf(self.source.address).call(), 0)
+        self.assertEqual(token.functions.balanceOf(self.receiver).call(), 5 * 10**18)
+
+    def test_disabled_feature_fails_before_sending(self):
+        delegation = self.make_delegate(self.burner, 0)
+        deploy(self.contract, delegation)
+        activate(self.contract, delegation, self.source, b"")
+        self.contract.State.orchestrators = [SimpleNamespace(delegation=delegation)]
+        nonce = self.w3.eth.get_transaction_count(self.burner.address)
+        for method, args in (("transcoder", (1, 1)), ("castVote", (1, 1)), ("voteOnPoll", (self.receiver, 0))):
+            with self.assertRaisesRegex(ValueError, "does not allow"):
+                self.contract.sendAction(0, None, method, *args)
+        self.assertEqual(self.w3.eth.get_transaction_count(self.burner.address), nonce)
+        # The on-chain policy matches the configured one, so a mismatch is caught at startup.
+        with self.assertRaises(ValueError):
+            self.make_delegate(self.burner, 1).verifyImplementation(self.w3, delegation.implementation)
 
     def test_setup_burner_only_runtime_and_rotation(self):
         first = self.make_delegate(self.burner)
@@ -155,7 +197,8 @@ class DelegationTests(unittest.TestCase):
             orch = state.OrchConf(
                 str(wallet_file), str(wallet_password), self.source.address, self.receiver, self.receiver, "delegated",
             )
-            source_args = ["--source-keystore", str(source_file), "--source-password-file", str(source_password)]
+            source_args = ["--source-keystore", str(source_file), "--source-password-file", str(source_password), "--yes"]
+            interactive_args = source_args[:-1]
             with (
                 mock.patch.object(state, "readOrchSection", return_value=orch),
                 mock.patch.object(self.contract, "isBonderAuthorized", return_value=True),
@@ -191,5 +234,18 @@ class DelegationTests(unittest.TestCase):
                 main(["status", "keystore1"])
                 main(["authorize", "keystore1", *source_args])
                 self.assertEqual(self.w3.eth.get_transaction_count(self.burner.address), wallet_nonce)
+                # Without --yes the OG key only signs after the operator types yes.
+                with mock.patch("builtins.input", return_value="no"):
+                    with self.assertRaisesRegex(ValueError, "Aborted"):
+                        main(["revoke", "keystore1", *interactive_args])
+                self.assertTrue(self.w3.eth.get_code(self.source.address).startswith(bytes.fromhex("ef0100")))
+                # A second RPC must agree on the source code before the OG key signs.
+                with self.assertRaisesRegex(ValueError, "verification RPC"):
+                    crossCheck(RPC, self.source.address, b"")
+                with mock.patch("builtins.input", return_value="yes"):
+                    main(["revoke", "keystore1", *interactive_args, "--verify-rpc", RPC])
+                self.assertEqual(self.w3.eth.get_code(self.source.address), b"")
+                main(["authorize", "keystore1", *source_args, "--verify-rpc", RPC])
+                self.assertTrue(self.w3.eth.get_code(self.source.address).startswith(bytes.fromhex("ef0100")))
                 main(["revoke", "keystore1", *source_args])
                 self.assertEqual(self.w3.eth.get_code(self.source.address), b"")

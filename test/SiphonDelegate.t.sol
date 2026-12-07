@@ -10,6 +10,8 @@ interface Vm {
     function etch(address target, bytes calldata code) external;
     function prank(address sender) external;
     function expectRevert(bytes4 selector) external;
+    function readFile(string calldata path) external view returns (string memory);
+    function parseJsonBytes(string calldata json, string calldata key) external pure returns (bytes memory);
 }
 
 contract MockRounds {
@@ -45,6 +47,9 @@ contract MockBonding {
     function isActiveTranscoder(address) external pure returns (bool) { return true; }
     function reward() external { lastReward = 100; }
 
+    uint256 public rewardCut;
+    function transcoder(uint256 rewardCut_, uint256) external { rewardCut = rewardCut_; }
+
     function claim() private {
         if (lastClaim < 100) {
             storedStake += 1 ether;
@@ -70,6 +75,16 @@ contract MockBonding {
     }
 }
 
+contract MockToken {
+    mapping(address => uint256) public balanceOf;
+    function mint(address to, uint256 amount) external { balanceOf[to] += amount; }
+    function transfer(address to, uint256 amount) external returns (bool) {
+        balanceOf[msg.sender] -= amount;
+        balanceOf[to] += amount;
+        return true;
+    }
+}
+
 contract LookalikePoll {
     function vote(uint256) external pure {}
 }
@@ -92,9 +107,79 @@ contract SiphonDelegateTest {
         BONDING.init();
         vm.deal(address(BONDING), 1 ether);
         vm.deal(source, 0.005 ether);
-        implementation = new SiphonDelegate(source, BURNER, RECEIVER, RECEIVER, 1 ether, 0.01 ether, true);
+        implementation = deploy(abi.encode(source, BURNER, RECEIVER, RECEIVER, 1 ether, 0.01 ether, true, uint256(7)));
         vm.etch(source, abi.encodePacked(hex"ef0100", address(implementation)));
         delegate = SiphonDelegate(payable(source));
+    }
+
+    // Deploy the bundled artifact so the tests exercise the bytecode Siphon ships and verifies.
+    function deploy(bytes memory args) private returns (SiphonDelegate deployed) {
+        bytes memory initCode = bytes.concat(
+            vm.parseJsonBytes(vm.readFile("contracts/SiphonDelegate.json"), ".bytecode"), args
+        );
+        assembly { deployed := create(0, add(initCode, 0x20), mload(initCode)) }
+    }
+
+    function delegateWith(uint256 permissions) private returns (SiphonDelegate) {
+        SiphonDelegate restricted =
+            deploy(abi.encode(source, BURNER, RECEIVER, RECEIVER, 1 ether, 0.01 ether, true, permissions));
+        require(address(restricted) != address(0), "deployment failed");
+        vm.etch(source, abi.encodePacked(hex"ef0100", address(restricted)));
+        return SiphonDelegate(payable(source));
+    }
+
+    function testSendLptMovesWholeBalanceToReceiver() external {
+        MockToken token = MockToken(0x289ba1701C2F088cf0faf8B3705246331cB8A839);
+        vm.etch(address(token), address(new MockToken()).code);
+        SiphonDelegate core = delegateWith(0);
+        vm.prank(BURNER);
+        vm.expectRevert(SiphonDelegate.InsufficientExcess.selector);
+        core.sendLpt();
+        token.mint(source, 5 ether);
+        vm.prank(BURNER);
+        core.sendLpt();
+        require(token.balanceOf(source) == 0 && token.balanceOf(RECEIVER) == 5 ether, "LPT payout");
+        vm.expectRevert(SiphonDelegate.Unauthorized.selector);
+        core.sendLpt();
+    }
+
+    function testRejectsZeroFloorAndUnknownPermissions() external {
+        require(address(deploy(abi.encode(source, BURNER, RECEIVER, RECEIVER, 0, 0.01 ether, true, uint256(7)))) == address(0),
+            "zero floor accepted");
+        require(address(deploy(abi.encode(source, BURNER, RECEIVER, RECEIVER, 1, 0.01 ether, true, uint256(8)))) == address(0),
+            "unknown permission accepted");
+        require(address(deploy(abi.encode(source, BURNER, RECEIVER, RECEIVER, 1, 0.01 ether, true, uint256(0)))) != address(0),
+            "core-only delegate rejected");
+    }
+
+    function testDisabledFeaturesRevert() external {
+        SiphonDelegate core = delegateWith(0);
+        vm.prank(BURNER);
+        vm.expectRevert(SiphonDelegate.FeatureDisabled.selector);
+        core.transcoder(1, 1);
+        vm.prank(BURNER);
+        vm.expectRevert(SiphonDelegate.FeatureDisabled.selector);
+        core.castVote(1, 1);
+        vm.prank(BURNER);
+        vm.expectRevert(SiphonDelegate.FeatureDisabled.selector);
+        core.castVoteWithReason(1, 1, "");
+        vm.prank(BURNER);
+        vm.expectRevert(SiphonDelegate.FeatureDisabled.selector);
+        core.voteOnPoll(address(1), 0);
+        // Core actions keep working without optional features.
+        vm.prank(BURNER);
+        core.reward();
+    }
+
+    function testCommissionOnlyWhenAllowed() external {
+        SiphonDelegate votesOnly = delegateWith(6);
+        vm.prank(BURNER);
+        vm.expectRevert(SiphonDelegate.FeatureDisabled.selector);
+        votesOnly.transcoder(1, 1);
+        SiphonDelegate commission = delegateWith(1);
+        vm.prank(BURNER);
+        commission.transcoder(123, 1);
+        require(BONDING.rewardCut() == 123, "commission not set");
     }
 
     function testRejectsWrongCallerAndDirectImplementationCalls() external {

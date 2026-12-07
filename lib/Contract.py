@@ -59,6 +59,15 @@ abi_rounds_manager = getABI(State.SIPHON_ROOT + "/contracts/RoundsManager.json")
 treasury_manager = getABI(State.SIPHON_ROOT + "/contracts/LivepeerGovernor.json")
 poll_creator_abi = getABI(State.SIPHON_ROOT + "/contracts/PollCreator.json")
 poll_abi = getABI(State.SIPHON_ROOT + "/contracts/Poll.json")
+# Liquid LPT held by the source, for sweep_lpt
+LPT_TOKEN_ADDR = '0x289ba1701C2F088cf0faf8B3705246331cB8A839'
+token_abi = [
+    {"name": "balanceOf", "type": "function", "stateMutability": "view",
+     "inputs": [{"name": "account", "type": "address"}], "outputs": [{"name": "", "type": "uint256"}]},
+    {"name": "transfer", "type": "function", "stateMutability": "nonpayable",
+     "inputs": [{"name": "to", "type": "address"}, {"name": "amount", "type": "uint256"}],
+     "outputs": [{"name": "", "type": "bool"}]},
+]
 # connect to L2 rpc provider
 provider = web3.HTTPProvider(State.L2_RPC_PROVIDER)
 w3 = web3.Web3(provider)
@@ -68,6 +77,7 @@ bonding_contract = w3.eth.contract(address=BONDING_CONTRACT_ADDR, abi=abi_bondin
 rounds_contract = w3.eth.contract(address=ROUNDS_CONTRACT_ADDR, abi=abi_rounds_manager)
 treasury_contract = w3.eth.contract(address=GOVERNOR_CONTRACT_ADDR, abi=treasury_manager)
 poll_creator_contract = w3.eth.contract(address=POLL_CREATOR_ADDR, abi=poll_creator_abi)
+token_contract = w3.eth.contract(address=LPT_TOKEN_ADDR, abi=token_abi)
 # Only used to estimate rewards when calculating hints
 controller_abi = [{"name": "getContract", "type": "function", "stateMutability": "view",
     "inputs": [{"name": "_id", "type": "bytes32"}], "outputs": [{"name": "", "type": "address"}]}]
@@ -164,6 +174,9 @@ def getDelegation(orch, wallet_key):
         orch._source_address, w3.eth.account.from_key(wallet_key),
         orch._target_address_lpt, orch._target_address_eth,
         toWei(State.LPT_MINVAL), toWei(State.ETH_MINVAL), State.WITHDRAW_TO_RECEIVER,
+        State.DELEGATE_COMMISSION * Delegate.ALLOW_COMMISSION
+        | State.DELEGATE_TREASURY_VOTES * Delegate.ALLOW_TREASURY_VOTE
+        | State.DELEGATE_POLL_VOTES * Delegate.ALLOW_POLL_VOTE,
     )
 
 
@@ -174,6 +187,7 @@ def sendAction(idx, direct_tx, method, *args):
     delegation = getattr(State.orchestrators[idx], "delegation", None)
     if delegation is None:
         return sendTx(idx, direct_tx)
+    delegation.requireAllowed(method)
     delegation.ensureActive(w3)
     burner = delegation.burner
     nonce = w3.eth.get_transaction_count(burner.address, "latest")
@@ -477,11 +491,8 @@ def getPolls():
         Util.log("Found {0} polls".format(len(raw_polls)), 2)
         polls = []
         for poll in raw_polls:
-            poll_address = poll.args.poll
-            end_block = poll.args.endBlock
             polls.append({
-                "pollAddress": poll_address,
-                "endBlock": end_block,
+                "pollAddress": poll.args.poll,
                 "proposal": poll.args.proposal.hex() if isinstance(poll.args.proposal, bytes) else poll.args.proposal
             })
 
@@ -861,6 +872,37 @@ def checkEthBalance(idx):
             Util.log("{0} should top up their ETH balance ASAP!".format(State.orchestrators[idx].source_address), 1)
     except Exception as e:
         Util.log("Unable to get ETH balance: '{0}'".format(e), 1)
+
+"""
+@brief Updates the liquid (unbonded) LPT balance of the Orch
+@param idx: which Orch # in the set to check
+"""
+def refreshLiquidLpt(idx):
+    try:
+        balance = token_contract.functions.balanceOf(State.orchestrators[idx].source_checksum_address).call()
+        State.orchestrators[idx].balance_LPT_liquid = web3.Web3.from_wei(balance, 'ether')
+        Util.log("{0} has {1:.2f} liquid LPT".format(State.orchestrators[idx].source_address, State.orchestrators[idx].balance_LPT_liquid), 3)
+    except Exception as e:
+        Util.log("Unable to get liquid LPT balance: '{0}'".format(e), 1)
+
+"""
+@brief Transfers all liquid LPT to the LPT receiver
+@param idx: which Orch # in the set to use
+"""
+def doSendLpt(idx):
+    try:
+        orch = State.orchestrators[idx]
+        if orch.receiver_checksum_address_LPT == orch.source_checksum_address:
+            Util.log("Not sending liquid LPT, as the LPT receiver is the source", 2)
+            return
+        amount = token_contract.functions.balanceOf(orch.source_checksum_address).call()
+        if amount <= 0:
+            return
+        Util.log("Sending {0} wei of liquid LPT to {1}".format(amount, orch.receiver_checksum_address_LPT), 2)
+        sendAction(idx, token_contract.functions.transfer(orch.receiver_checksum_address_LPT, amount), "sendLpt")
+        Util.log('Transfer liquid LPT success.', 2)
+    except Exception as e:
+        Util.log("Unable to send liquid LPT: {0}".format(e), 1)
 
 """
 @brief Transfers all ETH minus ETH_MINVAL to the receiver wallet

@@ -189,13 +189,44 @@ def unlockSource(path, address, action, password_file=None):
 def addSourceKeyOptions(command):
     command.add_argument("--source-keystore", required=True, help="Path to the OG encrypted keystore")
     command.add_argument("--source-password-file", help="Path to the OG keystore password file. Prompts when omitted.")
+    command.add_argument("--verify-rpc", help="Second Arbitrum One RPC to cross-check code before the OG key signs")
+    command.add_argument("--yes", action="store_true", help="Sign without the confirmation prompt")
 
 
 def showSettings(delegation):
     for name, value in delegation.settings.items():
+        if name == "permissions":
+            print("optional actions = {0}".format(Delegate.describePermissions(value)))
+            continue
         unit = " wei" if name in ("lptFloor", "ethReserve") else ""
         label = "wallet" if name == "burner" else name
         print("{0} = {1}{2}".format(label, value, unit))
+
+
+"""
+@brief Asks the operator to approve a change before the OG key signs it
+"""
+def confirm(summary, assume_yes):
+    print(summary)
+    if assume_yes:
+        return
+    if input("Type yes to sign this with the original key: ").strip().lower() != "yes":
+        raise ValueError("Aborted. Nothing was signed with the original key.")
+
+
+"""
+@brief Rechecks the source and delegate code through a second, independent RPC before the OG key signs
+"""
+def crossCheck(url, source, expected_source_code, implementation=None, expected_runtime=None):
+    if url is None:
+        return
+    w3 = Web3(Web3.HTTPProvider(url))
+    Delegate.requireChain(w3)
+    if w3.eth.get_code(source) != expected_source_code:
+        raise ValueError("The verification RPC reports different code on the source. Do not sign; check both RPCs.")
+    if implementation is not None and w3.eth.get_code(implementation) != expected_runtime:
+        raise ValueError("The verification RPC reports different delegate code. Do not sign; check both RPCs.")
+    print("Verification RPC agrees on the source and delegate code")
 
 
 ### Command line
@@ -229,7 +260,8 @@ def main(argv=None):
         if not code:
             print("No delegation installed for {0}".format(source))
             return
-        print("Revoking delegation to {0} for {1}".format(Delegate.getImplementation(code), source))
+        crossCheck(args.verify_rpc, source, code)
+        confirm("Revoking delegation to {0} for {1}".format(Delegate.getImplementation(code), source), args.yes)
         source_account = unlockSource(args.source_keystore, source, "revoke this delegation", args.source_password_file)
         payer = Delegate.loadRawKey(args.relayer_key_file) if args.relayer_key_file else source_account
         print("Gas payer: {0}".format(payer.address))
@@ -266,6 +298,12 @@ def main(argv=None):
             print("Deployed delegate {0}".format(deploy(Contract, delegation)))
         else:
             print("Reusing deployed delegate {0}".format(implementation))
+        crossCheck(args.verify_rpc, source, code, delegation.implementation, delegation.expectedRuntime())
+        confirm(
+            "The original key will delegate {0} to {1} with the settings above. "
+            "Wallet {2} pays gas.".format(source, delegation.implementation, delegation.burner.address),
+            args.yes,
+        )
         activate(Contract, delegation, source_account, code)
 
     print("Active delegation to {0} verified for {1}".format(delegation.implementation, source))

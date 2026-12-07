@@ -13,6 +13,27 @@ DELEGATION_PREFIX = bytes.fromhex("ef0100")
 ZERO_ADDRESS = "0x" + "00" * 20
 ARTIFACT = json.loads((Path(__file__).resolve().parents[1] / "contracts" / "SiphonDelegate.json").read_text())
 
+# Optional delegate features, matching the ALLOW_* constants in SiphonDelegate.sol
+ALLOW_COMMISSION = 1
+ALLOW_TREASURY_VOTE = 2
+ALLOW_POLL_VOTE = 4
+FEATURES = {
+    ALLOW_COMMISSION: ("commission changes", "delegate_commission"),
+    ALLOW_TREASURY_VOTE: ("treasury votes", "delegate_treasury_votes"),
+    ALLOW_POLL_VOTE: ("poll votes", "delegate_poll_votes"),
+}
+REQUIRED_FEATURE = {
+    "transcoder": ALLOW_COMMISSION,
+    "castVote": ALLOW_TREASURY_VOTE,
+    "castVoteWithReason": ALLOW_TREASURY_VOTE,
+    "voteOnPoll": ALLOW_POLL_VOTE,
+}
+
+
+def describePermissions(permissions):
+    enabled = [name for bit, (name, _) in FEATURES.items() if permissions & bit]
+    return ", ".join(enabled) if enabled else "none"
+
 
 ### Keys and delegation code
 
@@ -58,7 +79,7 @@ def getImplementation(code):
 
 
 class Delegation:
-    def __init__(self, source, burner, lpt_receiver, eth_receiver, lpt_floor, eth_reserve, withdraw_to_receiver):
+    def __init__(self, source, burner, lpt_receiver, eth_receiver, lpt_floor, eth_reserve, withdraw_to_receiver, permissions):
         self.burner = burner
         self.implementation = None
         self.settings = {
@@ -69,6 +90,7 @@ class Delegation:
             "lptFloor": lpt_floor,
             "ethReserve": eth_reserve,
             "withdrawToReceiver": withdraw_to_receiver,
+            "permissions": permissions,
         }
         source = self.source
         if source in (ZERO_ADDRESS, burner.address):
@@ -77,10 +99,23 @@ class Delegation:
             raise ValueError("Receivers must be nonzero and distinct from the source")
         if not all(0 <= value < 2**256 for value in (lpt_floor, eth_reserve)):
             raise ValueError("Reserves must be nonnegative and fit in uint256")
+        if lpt_floor == 0:
+            raise ValueError("lpt_minval must be above 0 in delegated mode, or the wallet could move the full self-bond")
+        if permissions & ~sum(FEATURES) or permissions < 0:
+            raise ValueError("Unknown delegate permission bits: {0}".format(permissions))
 
     @property
     def source(self):
         return self.settings["source"]
+
+    def requireAllowed(self, method):
+        feature = REQUIRED_FEATURE.get(method)
+        if feature is not None and not self.settings["permissions"] & feature:
+            name, option = FEATURES[feature]
+            raise ValueError(
+                "This delegate does not allow {0}. Use the original key, or set {1} = true and re-authorize with "
+                "SiphonSetup.py authorize --replace".format(name, option)
+            )
 
     def getContract(self, w3):
         return w3.eth.contract(address=self.source, abi=ARTIFACT["abi"])

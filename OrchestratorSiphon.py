@@ -78,6 +78,7 @@ class Orchestrator:
         self.previous_ETH_refresh = 0
         self.balance_ETH_pending = 0
         self.balance_ETH = 0
+        self.balance_LPT_liquid = 0
         # Round details
         self.previous_round_refresh = 0
         self.previous_reward_round = 0
@@ -140,6 +141,8 @@ def refreshState():
             Util.log("(cached) {0}'s pending stake is {1:.2f} LPT. Refreshing in {2:.0f} seconds...".format(State.orchestrators[i].source_address, State.orchestrators[i].balance_LPT_pending, State.WAIT_TIME_LPT_REFRESH - (current_time - State.orchestrators[i].previous_LPT_refresh)), 3)
         else:
             Contract.refreshStake(i)
+            if State.SWEEP_LPT:
+                Contract.refreshLiquidLpt(i)
 
         # Transfer pending LPT if threshold is reached
         if State.orchestrators[i].balance_LPT_pending < State.LPT_THRESHOLD:
@@ -150,6 +153,11 @@ def refreshState():
             Util.log("{0} has {1:.2f} LPT pending stake > threshold of {2:.2f} LPT".format(State.orchestrators[i].source_address, State.orchestrators[i].balance_LPT_pending, State.LPT_THRESHOLD), 2)
             Contract.doTransferBond(i)
             Contract.refreshStake(i)
+
+        # Send liquid LPT to the receiver if enabled and above threshold
+        if State.SWEEP_LPT and State.orchestrators[i].balance_LPT_liquid >= State.LPT_THRESHOLD:
+            Contract.doSendLpt(i)
+            Contract.refreshLiquidLpt(i)
 
         # Then check pending ETH balance
         if current_time < State.orchestrators[i].previous_ETH_refresh + State.WAIT_TIME_ETH_REFRESH:

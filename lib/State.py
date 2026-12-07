@@ -82,9 +82,11 @@ if any(orch.mode == "delegated" for orch in KEYSTORE_CONFIGS) and len(set(source
 """
 @brief Parses an optional boolean environment override using the same values as the ini file
 """
-def readBoolean(section, name, env):
+def readBoolean(section, name, env, fallback=None):
     value = os.getenv(env)
     if value is None:
+        if fallback is not None:
+            return config.getboolean(section, name, fallback=fallback)
         return config.getboolean(section, name)
     try:
         return configparser.ConfigParser.BOOLEAN_STATES[value.strip().lower()]
@@ -95,6 +97,11 @@ def readBoolean(section, name, env):
 # Features
 WITHDRAW_TO_RECEIVER = readBoolean('features', 'withdraw_to_receiver', 'SIPHON_WITHDRAW_TO_RECEIVER')
 CLEAR_PASSWORD = readBoolean('features', 'clear_password', 'SIPHON_CLEAR_PASSWORD')
+SWEEP_LPT = readBoolean('features', 'sweep_lpt', 'SIPHON_SWEEP_LPT', False)
+# Optional actions the delegated wallet may perform. These are fixed in the delegate at authorization.
+DELEGATE_COMMISSION = readBoolean('features', 'delegate_commission', 'SIPHON_DELEGATE_COMMISSION', True)
+DELEGATE_TREASURY_VOTES = readBoolean('features', 'delegate_treasury_votes', 'SIPHON_DELEGATE_TREASURY_VOTES', True)
+DELEGATE_POLL_VOTES = readBoolean('features', 'delegate_poll_votes', 'SIPHON_DELEGATE_POLL_VOTES', True)
 # Thresholds
 LPT_THRESHOLD = float(os.getenv('SIPHON_LPT_THRESHOLD', config['thresholds']['lpt_threshold']))
 ETH_THRESHOLD = float(os.getenv('SIPHON_ETH_THRESHOLD', config['thresholds']['eth_threshold']))

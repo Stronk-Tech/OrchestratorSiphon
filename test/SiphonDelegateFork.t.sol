@@ -39,7 +39,7 @@ contract SiphonDelegateForkTest {
 
     function install(address source, uint256 ethReserve) private returns (SiphonDelegate) {
         bytes memory creation = vm.parseJsonBytes(vm.readFile("contracts/SiphonDelegate.json"), ".bytecode");
-        bytes memory initCode = bytes.concat(creation, abi.encode(source, BURNER, RECEIVER, RECEIVER, 1 ether, ethReserve, true));
+        bytes memory initCode = bytes.concat(creation, abi.encode(source, BURNER, RECEIVER, RECEIVER, 1 ether, ethReserve, true, uint256(7)));
         address implementation;
         assembly { implementation := create(0, add(initCode, 0x20), mload(initCode)) }
         require(implementation != address(0), "artifact deployment failed");
