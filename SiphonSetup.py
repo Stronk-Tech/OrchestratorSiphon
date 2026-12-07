@@ -9,10 +9,14 @@ from pathlib import Path
 import sys
 
 from eth_account import Account
+import rlp #< Derive the address of the wallet's most recent CREATE deployment
 from web3 import Web3
 
 # Import our own libraries
 from lib import Delegate
+
+
+SET_CODE_MIN_GAS = 100_000
 
 
 ### Wallet and delegation transactions
@@ -58,6 +62,24 @@ def deploy(contract, delegation):
     receipt = contract.broadcastTx(transaction, burner.key)
     delegation.verifyImplementation(w3, receipt["contractAddress"])
     return delegation.implementation
+
+
+"""
+@brief Recovers a completed deployment when authorization failed before a transaction was accepted
+@return The deployed address if its exact bytecode and immutable settings match, otherwise None
+"""
+def resumeDeployment(w3, delegation):
+    wallet = delegation.burner.address
+    nonce = settledNonce(w3, wallet)
+    if nonce == 0:
+        return None
+    creation = rlp.encode([Web3.to_bytes(hexstr=wallet), nonce - 1])
+    implementation = Web3.to_checksum_address(Web3.keccak(creation)[-20:])
+    try:
+        delegation.verifyImplementation(w3, implementation)
+    except ValueError:
+        return None
+    return implementation
 
 
 """
@@ -124,7 +146,10 @@ def changeDelegation(contract, source_account, payer, target, expected_previous,
         "r": hex(authorization.r), "s": hex(authorization.s),
     }]
     estimate = w3.manager.request_blocking("eth_estimateGas", [rpc_tx])
-    tx["gas"] = int(estimate, 16) if isinstance(estimate, str) else estimate
+    estimate = int(estimate, 16) if isinstance(estimate, str) else estimate
+    # Arbitrum charges L1 data posting costs out of the gas limit. Leave room for the signed authorization and fee changes.
+    tx["gas"] = max(SET_CODE_MIN_GAS, 2 * estimate)
+    print("{0} gas limit: {1} (RPC estimate: {2})".format(action, tx["gas"], estimate))
     # Recheck the nonce and indicator immediately before handing the signed transaction to the RPC.
     if w3.eth.get_code(source) != expected_previous or settledNonce(w3, source) != source_nonce:
         raise ValueError("Source changed during authorization. Recheck its current delegation and retry.")
@@ -236,7 +261,11 @@ def main(argv=None):
         )
         if Contract.w3.eth.get_code(source) != code:
             raise ValueError("Source delegation changed during setup")
-        print("Deployed delegate {0}".format(deploy(Contract, delegation)))
+        implementation = resumeDeployment(Contract.w3, delegation)
+        if implementation is None:
+            print("Deployed delegate {0}".format(deploy(Contract, delegation)))
+        else:
+            print("Reusing deployed delegate {0}".format(implementation))
         activate(Contract, delegation, source_account, code)
 
     print("Active delegation to {0} verified for {1}".format(delegation.implementation, source))

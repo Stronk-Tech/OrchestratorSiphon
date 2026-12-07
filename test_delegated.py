@@ -162,7 +162,29 @@ class DelegationTests(unittest.TestCase):
                 mock.patch("SiphonSetup.getpass", side_effect=AssertionError("setup prompted despite the password file")),
                 mock.patch("lib.Util.getpass", side_effect=AssertionError("runtime wallet prompted despite the password file")),
             ):
-                main(["authorize", "keystore1", *source_args])
+                broadcast = self.contract.broadcastTx
+
+                def rejectActivation(tx, key):
+                    if tx.get("type") == 4:
+                        raise ValueError("intrinsic gas too low")
+                    return broadcast(tx, key)
+
+                with mock.patch.object(self.contract, "broadcastTx", side_effect=rejectActivation):
+                    with self.assertRaisesRegex(RuntimeError, "intrinsic gas too low"):
+                        main(["authorize", "keystore1", *source_args])
+                self.assertEqual(self.w3.eth.get_transaction_count(self.burner.address), 1)
+                self.assertEqual(self.w3.eth.get_code(self.source.address), b"")
+
+                request = self.w3.manager.request_blocking
+
+                def underestimateActivation(method, params, *args, **kwargs):
+                    if method == "eth_estimateGas" and params[0].get("type") == "0x4":
+                        return "0x5208"  # Below the intrinsic gas for a set-code transaction.
+                    return request(method, params, *args, **kwargs)
+
+                with mock.patch.object(self.w3.manager, "request_blocking", side_effect=underestimateActivation):
+                    main(["authorize", "keystore1", *source_args])
+                self.assertEqual(self.w3.eth.get_transaction_count(self.burner.address), 2)
                 code = self.w3.eth.get_code(self.source.address)
                 self.assertTrue(code.startswith(bytes.fromhex("ef0100")))
                 wallet_nonce = self.w3.eth.get_transaction_count(self.burner.address)
