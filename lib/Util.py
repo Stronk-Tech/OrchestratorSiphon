@@ -1,6 +1,7 @@
 # Contains all generic functions separate from the main logic
 # These are shared between all libraries and the main script
 from datetime import datetime #< Used to print the current time
+from getpass import getpass #< Prompt for keystore passwords without echoing them
 import sys #< Used to flush STDOUT or exit
 import os #< Check if a filepath is valid
 import web3 #< Handling wallet addresses
@@ -88,3 +89,27 @@ def getPrivateKey(keystore_path, password):
     except Exception as e:
         log("Unable to decrypt key: {0}".format(e), 1)
         return ""
+
+
+"""
+@brief Unlocks the keystore configured for the wallet that signs Siphon transactions
+@param orch: the wallet and source settings for this orchestrator
+@return The wallet private key. Raises if the configured file or password is unusable.
+"""
+def unlockWallet(orch):
+    if not orch._wallet_path:
+        raise ValueError("Set keystore to the wallet file in this orchestrator's config section")
+    keystore_path = os.path.expanduser(orch._wallet_path)
+    if not checkPath(keystore_path):
+        raise ValueError("Wallet keystore file not found: {0}".format(keystore_path))
+    if orch._wallet_password:
+        password = os.path.expanduser(orch._wallet_password)
+        key = getPrivateKey(keystore_path, password if checkPath(password) else orch._wallet_password)
+        if not key:
+            raise ValueError("Unable to decrypt the configured wallet keystore")
+        return key
+
+    while True:
+        key = getPrivateKey(keystore_path, getpass("Enter the password for {0}: ".format(keystore_path)))
+        if key:
+            return key

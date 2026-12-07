@@ -8,7 +8,7 @@ import re #< Parse proposal description
 import time #< For rate limiting in chunked queries
 from decimal import Decimal #< Exact conversion of configured LPT/ETH amounts to wei
 # Import our own libraries
-from lib import Util, State, Hints
+from lib import Util, State, Hints, Delegate
 
 
 BONDING_CONTRACT_ADDR = '0x35Bcf3c30594191d53231E4FF333E8A770453e40'
@@ -55,6 +55,12 @@ def getABI(path):
         sys.exit(1)
 
 abi_bonding_manager = getABI(State.SIPHON_ROOT + "/contracts/BondingManager.json")
+if not any(item.get("name") == "isThirdPartyBonderAuthorized" for item in abi_bonding_manager):
+    abi_bonding_manager.append({
+        "type": "function", "name": "isThirdPartyBonderAuthorized", "stateMutability": "view",
+        "inputs": [{"name": "receiver", "type": "address"}, {"name": "bonder", "type": "address"}],
+        "outputs": [{"name": "", "type": "bool"}],
+    })
 abi_rounds_manager = getABI(State.SIPHON_ROOT + "/contracts/RoundsManager.json")
 treasury_manager = getABI(State.SIPHON_ROOT + "/contracts/LivepeerGovernor.json")
 poll_creator_abi = getABI(State.SIPHON_ROOT + "/contracts/PollCreator.json")
@@ -128,7 +134,10 @@ def waitForReceipt(transaction_hash):
 @return the transaction receipt. Raises an exception if the transaction reverted
 """
 def sendTx(idx, tx):
-    sender = State.orchestrators[idx].source_checksum_address
+    orch = State.orchestrators[idx]
+    if getattr(orch, "delegation", None) is not None:
+        raise ValueError("Delegated orchestrators require an explicit Siphon action")
+    sender = orch.source_checksum_address
     tx_params = {
         "from": sender,
         **gasParams(),
@@ -138,8 +147,11 @@ def sendTx(idx, tx):
         transaction_obj = {**tx, **tx_params}
     else:
         transaction_obj = tx.build_transaction(tx_params)
-    # Sign and initiate transaction
-    signed_transaction = w3.eth.account.sign_transaction(transaction_obj, State.orchestrators[idx].source_private_key)
+    return broadcastTx(transaction_obj, orch.source_private_key)
+
+
+def broadcastTx(transaction_obj, key):
+    signed_transaction = w3.eth.account.sign_transaction(transaction_obj, key)
     transaction_hash = w3.eth.send_raw_transaction(signed_transaction.raw_transaction)
     Util.log("Initiated transaction with hash {0}".format(transaction_hash.hex()), 2)
     # Wait for transaction to be confirmed
@@ -148,6 +160,49 @@ def sendTx(idx, tx):
     if receipt['status'] != 1:
         raise Exception("transaction {0} reverted on-chain".format(transaction_hash.hex()))
     return receipt
+
+
+"""
+@brief Builds the expected delegation settings from the orchestrator and its configured wallet
+"""
+def getDelegation(orch, wallet_key):
+    return Delegate.Delegation(
+        orch._source_address, w3.eth.account.from_key(wallet_key),
+        orch._target_address_lpt, orch._target_address_eth,
+        toWei(State.LPT_MINVAL), toWei(State.ETH_MINVAL), State.WITHDRAW_TO_RECEIVER,
+    )
+
+
+"""
+@brief Sends a Siphon action through the delegate or as a direct transaction
+"""
+def sendAction(idx, direct_tx, method, *args):
+    delegation = getattr(State.orchestrators[idx], "delegation", None)
+    if delegation is None:
+        return sendTx(idx, direct_tx)
+    delegation.ensureActive(w3)
+    burner = delegation.burner
+    nonce = w3.eth.get_transaction_count(burner.address, "latest")
+    if w3.eth.get_transaction_count(burner.address, "pending") != nonce:
+        raise ValueError("Burner {0} has a pending transaction".format(burner.address))
+    function = getattr(delegation.getContract(w3).functions, method)(*args)
+    tx = function.build_transaction({"from": burner.address, "nonce": nonce, "chainId": Delegate.CHAIN_ID, **gasParams()})
+    delegation.ensureActive(w3)
+    receipt = broadcastTx(tx, burner.key)
+    delegation.verifyReceipt(w3, receipt, web3.Web3.to_bytes(hexstr=tx["data"])[:4])
+    return receipt
+
+
+def checkDelegation(idx):
+    delegation = getattr(State.orchestrators[idx], "delegation", None)
+    if delegation is None:
+        return True
+    try:
+        delegation.ensureActive(w3)
+        return True
+    except Exception as error:
+        Util.log(str(error), 1)
+        return False
 
 
 ### Governance & Treasury logic
@@ -370,7 +425,7 @@ def hasVoted(proposalId, address):
 def doCastVote(idx, proposalId, value):
     try:
         # Build, sign and send the transaction, then wait for it to be confirmed
-        sendTx(idx, treasury_contract.functions.castVote(proposalId, value))
+        sendAction(idx, treasury_contract.functions.castVote(proposalId, value), "castVote", proposalId, value)
         Util.log('Voted successfully', 2)
     except Exception as e:
         Util.log("Unable to vote: '{0}'".format(e), 1)
@@ -381,7 +436,8 @@ def doCastVote(idx, proposalId, value):
 def doCastVoteWithReason(idx, proposalId, value, reason):
     try:
         # Build, sign and send the transaction, then wait for it to be confirmed
-        sendTx(idx, treasury_contract.functions.castVoteWithReason(proposalId, value, reason))
+        sendAction(idx, treasury_contract.functions.castVoteWithReason(proposalId, value, reason),
+                   "castVoteWithReason", proposalId, value, reason)
         Util.log('Voted successfully', 2)
     except Exception as e:
         Util.log("Unable to vote: '{0}'".format(e), 1)
@@ -463,7 +519,7 @@ def doCastPollVote(idx, pollAddress, choiceId):
     try:
         poll_contract = w3.eth.contract(address=pollAddress, abi=poll_abi)
         # Build, sign and send the transaction, then wait for it to be confirmed
-        sendTx(idx, poll_contract.functions.vote(choiceId))
+        sendAction(idx, poll_contract.functions.vote(choiceId), "voteOnPoll", pollAddress, choiceId)
         Util.log('Poll vote cast successfully', 2)
     except Exception as e:
         Util.log("Unable to vote on poll: '{0}'".format(e), 1)
@@ -625,7 +681,14 @@ def refreshStake(idx):
       allowed once that Orchestrator called reward this round (or the receiver claimed this round), else the tx reverts
 """
 def canTransferBondToReceiver(idx):
-    receiver = State.orchestrators[idx].receiver_checksum_address_LPT
+    orch = State.orchestrators[idx]
+    receiver = orch.receiver_checksum_address_LPT
+    source = orch.source_checksum_address
+    if receiver == source:
+        return True
+    if not isBonderAuthorized(receiver, source):
+        Util.log("Waiting for LPT receiver {0} to authorize {1} as bonder".format(receiver, source), 1)
+        return False
     # DelegatorStatus: 0 = Pending, 1 = Bonded, 2 = Unbonded
     if bonding_contract.functions.delegatorStatus(receiver).call() == 2:
         return True
@@ -640,6 +703,10 @@ def canTransferBondToReceiver(idx):
         return True
     Util.log("Waiting for {0}, the Orchestrator of LPT receiver {1}, to call reward this round before transferring bond".format(delegate, receiver), 2)
     return False
+
+
+def isBonderAuthorized(receiver, source):
+    return bonding_contract.functions.isThirdPartyBonderAuthorized(receiver, source).call()
 
 """
 @brief Transfers all but LPT_MINVAL LPT stake to the configured destination wallet
@@ -665,8 +732,10 @@ def doTransferBond(idx):
         if hints is None:
             hints = [(web3.constants.ADDRESS_ZERO, web3.constants.ADDRESS_ZERO)] * 2
         # Build, sign and send the transaction, then wait for it to be confirmed
-        sendTx(idx, bonding_contract.functions.transferBond(State.orchestrators[idx].receiver_checksum_address_LPT, transfer_amount,
-            *checksumHints(hints)))
+        hints = checksumHints(hints)
+        sendAction(idx, bonding_contract.functions.transferBond(
+            State.orchestrators[idx].receiver_checksum_address_LPT, transfer_amount, *hints),
+            "transferBond", transfer_amount, *hints)
         Util.log('Transfer bond success.', 2)
     except Exception as e:
         Util.log("Unable to transfer bond: {0}".format(e), 1)
@@ -681,9 +750,10 @@ def doCallReward(idx):
         hints = Hints.calculateHints(pool_chain, [(State.orchestrators[idx].source_checksum_address, estimateReward(idx))])
         # Build, sign and send the transaction, then wait for it to be confirmed
         if hints is None:
-            sendTx(idx, bonding_contract.functions.reward())
+            sendAction(idx, bonding_contract.functions.reward(), "reward")
         else:
-            sendTx(idx, bonding_contract.functions.rewardWithHint(*checksumHints(hints)))
+            hints = checksumHints(hints)
+            sendAction(idx, bonding_contract.functions.rewardWithHint(*hints), "rewardWithHint", *hints)
         Util.log('Call to reward success.', 2)
     except Exception as e:
         Util.log("Unable to call reward: {0}".format(e), 1)
@@ -707,7 +777,8 @@ def doTranscoder(idx, reward_percent_to_keep, fee_percent_to_keep):
         Util.log("Contract parameters: rewardCut={0}, feeShare={1}".format(reward_cut, fee_share), 2)
 
         # Build, sign and send the transaction, then wait for it to be confirmed
-        sendTx(idx, bonding_contract.functions.transcoder(reward_cut, fee_share))
+        sendAction(idx, bonding_contract.functions.transcoder(reward_cut, fee_share),
+                   "transcoder", reward_cut, fee_share)
         Util.log('Transcoder rates set successfully', 2)
     except Exception as e:
         Util.log("Unable to set transcoder rates: {0}".format(e), 1)
@@ -728,7 +799,12 @@ def refreshFees(idx):
         State.orchestrators[idx].previous_ETH_refresh = datetime.now(timezone.utc).timestamp()
         Util.log("{0} has {1:.6f} ETH in pending fees".format(State.orchestrators[idx].source_address, available_eth), 2)
         if claimable['pending_fees'] > claimable['fees']:
-            Util.log("{0} earned another {1:.6f} ETH in fees after claiming this round, which becomes withdrawable next round".format(State.orchestrators[idx].source_address, web3.Web3.from_wei(claimable['pending_fees'] - claimable['fees'], 'ether')), 2)
+            extra = web3.Web3.from_wei(claimable['pending_fees'] - claimable['fees'], 'ether')
+            Util.log(
+                "{0} has {1:.6f} ETH in pending transcoder fees that cannot be withdrawn until a later round. "
+                "This excludes any stake share missed by claiming early.".format(State.orchestrators[idx].source_address, extra),
+                2,
+            )
     except Exception as e:
         Util.log("Unable to refresh fees: '{0}'".format(e), 1)
 
@@ -742,6 +818,10 @@ def doWithdrawFees(idx):
         transfer_amount = getClaimable(idx)['fees']
         if transfer_amount <= 0:
             Util.log("Not withdrawing fees, as there are no withdrawable fees", 2)
+            return
+        if getattr(State.orchestrators[idx], "delegation", None) is not None:
+            sendAction(idx, None, "withdrawFees", transfer_amount)
+            Util.log("Withdrew {0} wei using the delegate's fee routing policy".format(transfer_amount), 2)
             return
         receiver_address = State.orchestrators[idx].source_checksum_address
         if not State.WITHDRAW_TO_RECEIVER:
@@ -767,7 +847,19 @@ def checkEthBalance(idx):
         balance_ETH = web3.Web3.from_wei(balance_wei, 'ether')
         State.orchestrators[idx].balance_ETH = balance_ETH
         Util.log("{0} currently has {1:.4f} ETH in their wallet".format(State.orchestrators[idx].source_address, balance_ETH), 2)
-        if balance_ETH < State.ETH_WARN:
+        delegation = getattr(State.orchestrators[idx], "delegation", None)
+        if delegation is not None:
+            burner_eth = web3.Web3.from_wei(w3.eth.get_balance(delegation.burner.address), "ether")
+            if burner_eth < State.BURNER_ETH_WARN:
+                Util.log("Burner {0} has {1:.6f} ETH left to pay for Siphon transactions".format(
+                    delegation.burner.address, burner_eth), 1)
+            if balance_ETH < State.ETH_WARN:
+                Util.log(
+                    "Source {0} has {1:.6f} ETH for other Livepeer transactions and a source-funded revoke, "
+                    "below its configured warning level".format(delegation.source, balance_ETH),
+                    1,
+                )
+        elif balance_ETH < State.ETH_WARN:
             Util.log("{0} should top up their ETH balance ASAP!".format(State.orchestrators[idx].source_address), 1)
     except Exception as e:
         Util.log("Unable to get ETH balance: '{0}'".format(e), 1)
@@ -784,12 +876,12 @@ def doSendFees(idx):
             return
         Util.log("Should transfer {0} wei to {1}".format(transfer_amount, State.orchestrators[idx].target_checksum_address_ETH), 2)
         # Build, sign and send the transaction, then wait for it to be confirmed
-        sendTx(idx, {
+        sendAction(idx, {
             'to': State.orchestrators[idx].target_checksum_address_ETH,
             'value': transfer_amount,
             'gas': 300000,
             'chainId': 42161
-        })
+        }, "sendEth")
         Util.log('Transfer ETH success.', 2)
     except Exception as e:
         Util.log("Unable to send ETH: {0}".format(e), 1)

@@ -2,7 +2,7 @@
 import time #< Used to put the program to sleep to save CPU cycles
 from datetime import datetime, timezone #< Keep track of timers and expiration of cached variables
 import sys #< Used to exit the script
-from getpass import getpass # Used to get user input without printing it to screen
+from os.path import expanduser #< Resolve the configured password file path
 import signal #< Used to catch terminal signals to switch to interactive mode
 import argparse #< Used to launch the program locked into interactive mode
 # Import our own libraries
@@ -42,7 +42,7 @@ parser.add_argument(
 )
 args, unknown = parser.parse_known_args()
 if unknown:
-    Util.log(f"Warning: Skipping unknown arguments: {', '.join(unknown)}", 1)
+    Util.log("Warning: Skipping unknown arguments: {0}".format(', '.join(unknown)), 1)
 State.LOCK_INTERACTIVE = getattr(args, 'interactive', False) or getattr(args, 'it', False) or getattr(args, 'i', False)
 State.require_user_input = State.LOCK_INTERACTIVE
 
@@ -55,19 +55,16 @@ class Orchestrator:
     def __init__(self, obj):
         # Orch details
         self.source_address = obj._source_address
-        self.srcKeypath = obj._source_key
-        # Get private key
-        if obj._source_password == "":
-            self.source_private_key = ""
+        self.source_private_key = ""
+        self.delegation = None
+        wallet_key = Util.unlockWallet(obj)
+        if obj.mode == "delegated":
+            self.delegation = Contract.getDelegation(obj, wallet_key)
+            self.delegation.connect(Contract.w3)
         else:
-            self.source_private_key = Util.getPrivateKey(obj._source_key, obj._source_password)
-            # Immediately clear the text file containing the password
-            if State.CLEAR_PASSWORD:
-                Util.clearPassword(obj._source_password)
-            # If the password was set via file or environment var but failed to decrypt, exit
-            if self.source_private_key == "":
-                Util.log("Fatal error: Unable to decrypt keystore file. Exiting...", 1)
-                exit(1)
+            self.source_private_key = wallet_key
+        if State.CLEAR_PASSWORD and obj._wallet_password:
+            Util.clearPassword(expanduser(obj._wallet_password))
         self.source_checksum_address = Util.getChecksumAddr(obj._source_address)
         # Set target adresses
         self.target_address_ETH = obj._target_address_eth
@@ -88,13 +85,11 @@ class Orchestrator:
 # For each configured keystore, create a Orchestrator object
 for obj in State.KEYSTORE_CONFIGS:
     Util.log("Adding Orchestrator '{0}'".format(obj._source_address), 2)
-    State.orchestrators.append(Orchestrator(obj))
-
-# For each Orch with no password set, decrypt by user input
-for i in range(len(State.orchestrators)):
-    while State.orchestrators[i].source_private_key == "":
-        State.orchestrators[i].source_private_key = Util.getPrivateKey(State.orchestrators[i].srcKeypath, getpass("Enter the password for {0}: ".format(State.orchestrators[i].source_address)))
-
+    try:
+        State.orchestrators.append(Orchestrator(obj))
+    except Exception as error:
+        Util.log("Unable to configure {0}: {1}".format(obj._source_address, error), 1)
+        sys.exit(1)
 
 ### Main logic
 
@@ -118,6 +113,8 @@ def refreshState():
     # Now check each Orch keystore for expired cached values and do stuff
     for i in range(len(State.orchestrators)):
         Util.log("Refreshing Orchestrator '{0}'".format(State.orchestrators[i].source_address), 2)
+        if not Contract.checkDelegation(i):
+            continue
 
         # First check if we need to call reward. This happens before moving any stake or fees, since those txs claim the
         # Orch's earnings, after which rewards from the same round can only be moved in the next round

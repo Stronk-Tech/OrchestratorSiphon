@@ -2,7 +2,7 @@
 
 In order to protect your Orchestrator keystore file from being compromised, it's vital that no one else ever gets access to it. 
 
-This program provides easy access to just about any action that requires the original Orchestrator keystore. This way you can keep it unlinked from hot wallets and only store the keystore on 1 very secure machine and some (encrypted) backups.
+Siphon calls rewards, moves bonded LPT, withdraws fees, and handles commission changes and voting. In delegated mode a funded burner pays for these operations. The original orchestrator keystore stays offline between setup and burner rotations.
 
 > ⚠️ Do not trust anyone with access to your keystore, not even this script! Please take a look through the python source files to verify what the program does. You can search for `source_private_key` to find all locations where the key is accessed. In case of doubts, stick to the official `go-livepeer` binaries.
 
@@ -15,6 +15,93 @@ Make sure to modify the config to : ```nano OrchestratorSiphon/config.ini```
 > You can set an environment variable with `export CONFIGOPTION='VALUE'` on Linux and `set CONFIGOPTION=VALUE` on Windows. The config file shows the names of all corresponding environment variables.
 
 > ℹ️ Besides your RPC provider, the program fetches the list of active Orchestrators from the [Cloud SPE](https://github.com/Cloud-SPE) API once per round, to calculate gas-saving hints for `reward` and `transferBond`. Nothing about your keystore or wallets is sent. Set `source = onchain` (or `off`) in the `[hints]` section to only use your RPC provider.
+
+## Run with a burner on Arbitrum One
+
+Set up the signing wallet in the existing `[keystore1]` section on your trusted machine. Keep `source_address` as the original orchestrator address and leave the receivers set to your intended payout wallets. Set `lpt_minval`, `eth_minval`, and `withdraw_to_receiver` before authorization because the delegate enforces those settings on-chain.
+
+Use an existing encrypted wallet keystore or create one:
+
+```sh
+python3 SiphonSetup.py new-burner /path/to/siphon-wallet.json
+```
+
+Fund the signing wallet with Arbitrum One ETH. Configure its keystore and password using the existing options:
+
+```ini
+[keystore1]
+mode = delegated
+keystore = /path/to/siphon-wallet.json
+password = /path/to/siphon-wallet-password
+source_address = 0xORIGINAL_ORCHESTRATOR_ADDRESS
+receiver_address_eth = 0xETH_RECEIVER
+receiver_address_lpt = 0xLPT_RECEIVER
+```
+
+Stop the old Siphon process and let pending transactions clear. Run the following on the trusted machine with the original orchestrator keystore:
+
+```sh
+python3 SiphonSetup.py authorize keystore1 \
+  --source-keystore /path/to/original-keystore.json \
+  --source-password-file /path/to/original-password
+```
+
+Omit `--source-password-file` to enter the original password at the prompt. SiphonSetup unlocks the original key, deploys and verifies the delegate using the configured signing wallet, then uses that wallet to submit the authorization signed by the original key. The original key signs for its current nonce, so other transactions from that account can invalidate an authorization before it mines.
+
+Put the signing wallet's keystore and password on the Siphon host using the same config fields. Keep the original orchestrator keystore and password on the trusted machine. Siphon discovers the installed implementation from the orchestrator address and checks its bytecode and settings at startup. A section without a `mode` runs in direct mode.
+
+```sh
+python3 SiphonSetup.py status keystore1
+python3 OrchestratorSiphon.py
+```
+
+The status command checks the installed delegation, burner balance, and whether the LPT receiver authorized the **orchestrator** as a bonder. A separate LPT receiver must grant that permission through Livepeer Explorer in either signing mode. Use one sending process per burner. A changed delegation stops Siphon from sending for that orchestrator.
+
+The burner pays for Siphon transactions. The source ETH reserve can pay for other Livepeer transactions and a source-funded revoke. Size it for those uses, or use a funded relayer for revocation. `burner_eth_warn` tracks burner gas separately from `eth_warn`, which tracks the source.
+
+Both `transferBond` and `withdrawFees` can settle a round's earnings. A bond transfer can also settle the receiver's earnings. Claiming before all tickets are redeemed can miss the stake-proportional share of later fees. The transcoder's commission and its fees on prior cumulative rewards can carry forward separately. Rewarding first preserves the current round's reward but does not prevent this fee timing effect.
+
+The delegate accepts the poll runtime bytecode used by Livepeer's current polls. If Livepeer changes the poll factory but keeps the same runtime bytecode, update Siphon's poll discovery address. A new poll runtime needs an updated delegate, a redeploy, and a fresh OG authorization.
+
+`SIPHON_WITHDRAW_TO_RECEIVER=false` and `SIPHON_CLEAR_PASSWORD=false` now disable their respective options in either mode.
+
+### Rotate a burner
+
+Stop the running Siphon. Create and fund a new signing wallet and update `keystore` and `password` in the same section. On the trusted machine, repeat `authorize` with the original keystore and add `--replace`. Restart Siphon with the new wallet config after authorization. Changing a receiver, floor, reserve, or fee routing follows the same setup flow.
+
+The burner can call every Siphon operation, including commission changes and votes. Rotation removes the old burner’s access when the new delegation is installed. Votes or rate changes it submitted before rotation can already have taken effect. The original private key retains authority to replace the delegation.
+
+### Revoke a delegation
+
+If the burner is compromised, stop Siphon and revoke from the trusted machine with the OG keystore:
+
+```sh
+python3 SiphonSetup.py revoke keystore1 --source-keystore /path/to/original-keystore.json
+```
+
+By default the source pays gas. If it has insufficient ETH, pass `--relayer-key-file /path/to/funded-relayer.key` for a separate funded Arbitrum One account. The relayer key file contains a raw private key (32 bytes or hex) and must be owner-only. Pass `--source-password-file` to read the original keystore password from a file instead of the terminal. The command checks that the source code is empty after mining. It can be run again to check an attempted revoke after a timeout. Install a new delegate before restarting Siphon in delegated mode.
+
+### Build and test the delegate
+
+`contracts/SiphonDelegate.json` is the bundled deployment artifact. Rebuild it with `python3 contracts/build_siphon_delegate.py` and solc 0.8.39.
+
+Run the Solidity tests with `forge test`. For the signed Python integration tests, run `anvil --chain-id 42161 --hardfork prague` on localhost and then:
+
+```sh
+SIPHON_TEST_ANVIL_RPC=http://127.0.0.1:8545 python3 -m unittest test_delegated test_fees test_hints
+```
+
+The fork tests use an Arbitrum archive RPC. Run each group at its fixture block:
+
+| Test filter | Arbitrum block |
+| --- | ---: |
+| `^testPreRewardFork` | `530959090` |
+| `^testOperatingFork` | `531123440` |
+| `^testTreasuryFork` | `525610889` |
+
+```sh
+forge test --fork-url "$ARBITRUM_RPC_URL" --fork-block-number 531123440 --match-test '^testOperatingFork'
+```
 
 ## Dependencies
 
@@ -32,7 +119,7 @@ use the commands below for your setup to check and refresh the dependency versio
 cd OrchestratorSiphon
 python3 -m venv .venv
 source .venv/bin/activate
-pip install web3 eth-utils setuptools
+pip install -r requirements.txt
 ```
 
 To troubleshoot the warning inside this environment:
@@ -47,7 +134,7 @@ When running manually or via `systemd`, point to `.venv/bin/python3` (e.g. `Exec
 ### System interpreter with pip (`--user`)
 
 ```
-python3 -m pip install --user web3 eth-utils setuptools
+python3 -m pip install --user -r requirements.txt
 ```
 
 If the warning appears:

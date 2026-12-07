@@ -1,0 +1,8 @@
+[profile.default]
+src = "contracts"
+test = "test"
+solc_version = "0.8.39"
+evm_version = "prague"
+optimizer = true
+optimizer_runs = 200
+fs_permissions = [{ access = "read", path = "./contracts/SiphonDelegate.json" }]
