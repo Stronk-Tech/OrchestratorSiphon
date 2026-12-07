@@ -55,12 +55,6 @@ def getABI(path):
         sys.exit(1)
 
 abi_bonding_manager = getABI(State.SIPHON_ROOT + "/contracts/BondingManager.json")
-if not any(item.get("name") == "isThirdPartyBonderAuthorized" for item in abi_bonding_manager):
-    abi_bonding_manager.append({
-        "type": "function", "name": "isThirdPartyBonderAuthorized", "stateMutability": "view",
-        "inputs": [{"name": "receiver", "type": "address"}, {"name": "bonder", "type": "address"}],
-        "outputs": [{"name": "", "type": "bool"}],
-    })
 abi_rounds_manager = getABI(State.SIPHON_ROOT + "/contracts/RoundsManager.json")
 treasury_manager = getABI(State.SIPHON_ROOT + "/contracts/LivepeerGovernor.json")
 poll_creator_abi = getABI(State.SIPHON_ROOT + "/contracts/PollCreator.json")
@@ -677,8 +671,8 @@ def refreshStake(idx):
 @brief Checks whether transferBond is allowed to claim earnings for the LPT receiver, mirroring BondingManager._authorizeClaimEarnings
 @param idx: which Orch # in the set to check
 @return True if the transfer can go ahead. Raises an exception on RPC errors
-@note transferBond claims the earnings of the receiver too. If the receiver is delegated to an active Orchestrator, that is only
-      allowed once that Orchestrator called reward this round (or the receiver claimed this round), else the tx reverts
+@note A separate receiver must authorize the source as a bonder. transferBond also claims the receiver's earnings,
+      so an active delegate must have rewarded this round unless the receiver already claimed.
 """
 def canTransferBondToReceiver(idx):
     orch = State.orchestrators[idx]
@@ -687,7 +681,11 @@ def canTransferBondToReceiver(idx):
     if receiver == source:
         return True
     if not isBonderAuthorized(receiver, source):
-        Util.log("Waiting for LPT receiver {0} to authorize {1} as bonder".format(receiver, source), 1)
+        Util.log(
+            "Skipping bond transfer. From LPT receiver {0}, call setThirdPartyBonderAuthorization({1}, true) "
+            "on the Arbitrum One BondingManager at {2}.".format(receiver, source, BONDING_CONTRACT_ADDR),
+            1,
+        )
         return False
     # DelegatorStatus: 0 = Pending, 1 = Bonded, 2 = Unbonded
     if bonding_contract.functions.delegatorStatus(receiver).call() == 2:

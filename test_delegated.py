@@ -127,9 +127,15 @@ class DelegationTests(unittest.TestCase):
                 receiver_checksum_address_LPT=self.receiver,
                 delegation=delegation,
             )]
-            with mock.patch.object(self.contract, "isBonderAuthorized", return_value=False) as authorized:
+            with (
+                mock.patch.object(self.contract, "isBonderAuthorized", return_value=False) as authorized,
+                mock.patch.object(self.contract.Util, "log") as log,
+            ):
                 self.assertFalse(self.contract.canTransferBondToReceiver(0))
                 authorized.assert_called_once_with(self.receiver, self.source.address)
+                message = log.call_args.args[0]
+                self.assertIn(self.receiver, message)
+                self.assertIn("setThirdPartyBonderAuthorization({}, true)".format(self.source.address), message)
 
     def test_setup_uses_configured_wallet_and_og_password_file(self):
         state = self.contract.State

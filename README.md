@@ -16,6 +16,10 @@ Make sure to modify the config to : ```nano OrchestratorSiphon/config.ini```
 
 > ℹ️ Besides your RPC provider, the program fetches the list of active Orchestrators from the [Cloud SPE](https://github.com/Cloud-SPE) API once per round, to calculate gas-saving hints for `reward` and `transferBond`. Nothing about your keystore or wallets is sent. Set `source = onchain` (or `off`) in the `[hints]` section to only use your RPC provider.
 
+### Authorize LPT transfers
+
+When the LPT receiver is a separate wallet, it must authorize the orchestrator before Siphon can move bonded stake in either signing mode. Use Livepeer Explorer or submit `setThirdPartyBonderAuthorization(source_address, true)` from `receiver_address_lpt` to the Arbitrum One BondingManager at `0x35Bcf3c30594191d53231E4FF333E8A770453e40`. Siphon skips bond transfers and logs the required call until this authorization is in place. See the [Livepeer upgrade announcement](https://forum.livepeer.org/t/upcoming-breaking-protocol-change-third-party-bonding-will-require-authorization/3401/2).
+
 ## Run with a burner on Arbitrum One
 
 Set up the signing wallet in the existing `[keystore1]` section on your trusted machine. Keep `source_address` as the original orchestrator address and leave the receivers set to your intended payout wallets. Set `lpt_minval`, `eth_minval`, and `withdraw_to_receiver` before authorization because the delegate enforces those settings on-chain.
@@ -55,7 +59,7 @@ python3 SiphonSetup.py status keystore1
 python3 OrchestratorSiphon.py
 ```
 
-The status command checks the installed delegation, burner balance, and whether the LPT receiver authorized the **orchestrator** as a bonder. A separate LPT receiver must grant that permission through Livepeer Explorer in either signing mode. Use one sending process per burner. A changed delegation stops Siphon from sending for that orchestrator.
+The status command checks the installed delegation, burner balance, and whether the LPT receiver authorized the **orchestrator** as a bonder. Use one sending process per burner. A changed delegation stops Siphon from sending for that orchestrator.
 
 The burner pays for Siphon transactions. The source ETH reserve can pay for other Livepeer transactions and a source-funded revoke. Size it for those uses, or use a funded relayer for revocation. `burner_eth_warn` tracks burner gas separately from `eth_warn`, which tracks the source.
 
